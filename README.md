@@ -118,11 +118,45 @@ Every JSON success response has a top-level `data` object. Error responses follo
 }
 ```
 
-## Design notes
+## Quality Gate
 
-- PostgreSQL is the source of truth. A separate database in the same server holds Solid Queue's tables, keeping job storage apart from library data.
-- A one-shot Compose setup service prepares both databases before web and worker start. Repeated runs are safe.
-- Rswag serves a checked-in OpenAPI 3.1 document. Its library operations will be generated from request specs as they are implemented.
-- Books and readers use six-digit integer identifiers with database checks and unique indexes. Reader email uniqueness is case-insensitive. Borrowing history is retained; a partial unique index allows at most one active borrowing per book. The due date is exactly 30 days after borrowing.
-- There is no authentication or real email delivery in the task scope. `ReminderDelivery` represents delivery by saving and logging the full Action Mailer payload; the unique `(borrowing_id, kind)` index makes retried jobs idempotent. If logging fails after the payload is saved, the job fails but its retry does not create or log a duplicate; the payload remains available for operational inspection.
-- Reminder schedules use a durable outbox created in the same transaction as a borrowing. Delivery is at least once: concurrent recovery may enqueue duplicate jobs, while the unique `(borrowing_id, kind)` constraint makes the resulting reminder idempotent. Failed enqueue attempts leave the affected schedule pending, and the recurring `EnqueuePendingBorrowingRemindersJob` retries it each minute.
+### 1. Pre-commit
+
+- **RuboCop (`rubocop -a`)** — used for linting. The `-a` flag automatically fixes code style issues, saving both tokens and time.
+- **Reek** — I always include it in my own projects, as it significantly improves the quality of agent-generated code. It sometimes leads to overengineering, but in the long run, I prefer overengineered code to underengineered code.
+- **RSpec with SimpleCov and a 100% coverage requirement** — while this does not guarantee test quality or comprehensive coverage of all possible scenarios, it encourages the agent to think more carefully about what it is doing.
+
+### 2. Pre-push
+
+- **Mutant** — performs mutation testing to further ensure that tests are meaningful and properly cover the code. Mutation testing is limited to critical domain logic as a compromise, since it is time-consuming. This could be optimized further, as running mutation tests on every push is not always necessary.
+
+### 3. CI (GitHub Actions)
+
+- **Security** — Brakeman performs static security analysis of the application code, while Bundler Audit checks dependencies for known vulnerabilities.
+- **Linting, tests, test coverage, and mutation testing** — all checks are performed again in CI.
+- `openapi-quality` — validates the OpenAPI specification and ensures that `swagger/v1/swagger.yaml` is up to date.
+- `compose_smoke` — verifies that the container works correctly, including basic integration tests, volume persistence, and the API documentation.
+
+## Design Decisions
+
+1. **Soft delete (archiving) instead of physically deleting books.** This allows us to retain and access historical borrowing records. The endpoint uses the HTTP `DELETE` method even though the book is not physically removed.
+
+2. **Dynamically calculated borrowing status instead of a separate column in the `books` table.** This avoids duplicating state by creating a `Borrowing` record and updating the book's status separately. It also eliminates the need for two database changes within a transaction.
+
+3. **SQL `CHECK` constraints in addition to model validations.** Rails provides readable API errors, while database-level constraints offer an additional layer of protection against invalid data.
+
+4. **`BorrowBook`, `ReturnBook`, and `ArchiveBook` services.** These follow the Single Responsibility Principle and make testing easier.
+
+5. **Transactions and locking on the `Book` record when borrowing, returning, or archiving a book.** Two concurrent requests could otherwise read the same `available` state. Locking prevents conflicting operations, and an HTTP `409 Conflict` response is returned when a conflict occurs.
+
+6. **30 days = 720 hours.** The task did not explicitly specify whether this meant 30 full calendar days or 720 hours, so I assumed the latter.
+
+7. **Solid Queue.** A natural choice for an MVP of this size using Rails 8. If traffic increases in the future, it can be migrated to Redis and Sidekiq.
+
+8. **`BorrowingReminderSchedule`.** A borrowing record may be successfully persisted while the attempt to enqueue a job fails. Persisting the reminder schedule within the same transaction preserves the information that the reminder still needs to be enqueued.
+
+9. **Persisting the reminder payload in the database.** This allows us to inspect which reminders were created. The task does not send real email, so the payload is evidence of the prepared reminder rather than proof of delivery.
+
+10. **RFC 9457-compliant errors.** The API client always receives a consistent error structure. This makes it easier to build a frontend or another API client, as `404`, `409`, and `422` responses contain predictable fields rather than varying Rails exceptions depending on the endpoint.
+
+11. **Swagger and OpenAPI.** Manually maintained documentation often drifts out of sync with the actual code. In this approach, tests describe actual requests and responses, and the YAML specification is generated from them. Any endpoint change that is not reflected in the API contract causes the quality gate to fail.
